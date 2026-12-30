@@ -51,7 +51,7 @@ static class Program
         for (int i = 0; i < 4; i++) { engine.Tick(); Thread.Sleep(cfg.Global.TickMs); }
         using var form = new SettingsForm(cfg, engine, () => { });
         int pages = form.BuildAllPages();
-        Console.WriteLine($"settings pages built: {pages}; sections: {engine.Panels.Count}; drives: {engine.CurrentVolumes.Count}; adapters: {engine.CurrentAdapters.Count}");
+        Console.WriteLine($"settings pages built: {pages}; sections: {engine.Panels.Count}; drives: {engine.CurrentVolumes.Count}; adapters: {engine.CurrentAdapters.Count}; gpus: {string.Join(", ", (cfg.Panels.FirstOrDefault(p => p.Kind == PanelKind.Gpu)?.Gpus ?? new()).Select(g => g.Name))}");
         if (page != null && png != null) { form.SavePage(page, png); Console.WriteLine($"page {page} -> {png}"); }   // --selftest --page Updates --shot x.png
         return 0;
     }
@@ -198,7 +198,23 @@ static class Program
             new VolumeRow { Letter = "M", Label = "Media", Kind = VolKind.Network, Total = 8000 * Gib, Free = 4400 * Gib },
             new VolumeRow { Letter = "U", Label = "USB stick", Kind = VolKind.Removable, Total = 64 * Gib, Free = 51 * Gib },
         } } : null;
-        using var engine = new Engine(cfg, demoVolumes, configPath: cfgPath, battery: demoBattery, weather: demoWeather, iis: demoIis, hyperV: demoHyperV, shares: demoShares, ai: demoAi, demoDriveGraphs: demo); using var r = new D2DRenderer(ForceWarp);
+        // One card of each make, so a shot shows every icon.
+        var demoGpus = demo ? new FakeGpuProvider
+        {
+            Gpus = new GpuInfo[]
+            {
+                new("10DE-2B85-01.00", GpuVendor.Nvidia, "NVIDIA GeForce RTX 5090", "5090", 0),
+                new("1002-744C-02.00", GpuVendor.Amd, "AMD Radeon RX 7900 XTX", "7900 XTX", 1),
+                new("8086-A780-00.02", GpuVendor.Intel, "Intel(R) UHD Graphics 770", "UHD 770", 2),
+            },
+            Values =
+            {
+                ["10DE-2B85-01.00"] = new GpuReading(46, 0, 12, 11.2 * GB, 32 * GB, 214, 2610),
+                ["1002-744C-02.00"] = new GpuReading(18, 0, 0, 5.1 * GB, 24 * GB),
+                ["8086-A780-00.02"] = new GpuReading(7, 0, 3, 0.9 * GB, 16 * GB),
+            },
+        } : null;
+        using var engine = new Engine(cfg, demoVolumes, configPath: cfgPath, battery: demoBattery, weather: demoWeather, iis: demoIis, hyperV: demoHyperV, shares: demoShares, ai: demoAi, demoDriveGraphs: demo, gpu: demoGpus); using var r = new D2DRenderer(ForceWarp);
         for (int i = 0; i < 6; i++) { engine.Tick(); Thread.Sleep(cfg.Global.TickMs); }
         if (demo) { engine.DemoFill(); DemoFillClipboard(engine); r.ShowSettingsGear = true; }   // showcase the hover-only Settings gear in demo shots
         r.Resize(engine.TotalWidth, engine.TotalHeight, scale); r.Render(engine, cfg.Global);

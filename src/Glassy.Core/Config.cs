@@ -53,6 +53,19 @@ public sealed class LineConfig
     public bool Visible { get; set; } = true;
     public bool Glow { get; set; }
     public bool Fill { get; set; }
+    public LineConfig Clone() => (LineConfig)MemberwiseClone();
+}
+
+/// <summary>What the user chose for one graphics card.</summary>
+public sealed class GpuConfig
+{
+    public string Id { get; set; } = "";              // GpuInfo.Id
+    public string Name { get; set; } = "";            // last seen driver name, so Settings can name a card that isn't there now
+    public bool Enabled { get; set; } = true;
+    public int Height { get; set; }                   // own graph's height; 0 = the panel's Height
+    public string Label { get; set; } = "";           // text in the icon; "" = the chipset ("3080 Ti")
+    public List<LineConfig> Lines { get; set; } = new();           // in its own graph
+    public List<LineConfig> CombinedLines { get; set; } = new();   // in the graph shared by all cards
 }
 
 public sealed class PanelConfig
@@ -75,6 +88,9 @@ public sealed class PanelConfig
     // Network
     public bool SeparateAdapters { get; set; }                 // false = one combined graph of all physical adapters
     public List<string> Adapters { get; set; } = new();        // when SeparateAdapters: one graph per adapter listed here
+    // GPU
+    public bool SeparateGpus { get; set; } = true;              // false = one graph for every switched-on card; true = one graph per card
+    public List<GpuConfig> Gpus { get; set; } = new();          // one entry per card ever seen; Lines above only seeds a new card's styling
     // Drives (one section per mounted drive: activity graph + space bar)
     public List<string> HiddenDrives { get; set; } = new();    // drive letters the user turned off
     public bool ShowActivity { get; set; } = true;

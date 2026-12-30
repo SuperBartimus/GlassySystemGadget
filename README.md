@@ -13,7 +13,11 @@ Panels (each its own graph group, reorderable, individually switchable):
 - CPU: total plus one line per logical thread (P and E cores named and coloured
   separately)
 - Memory: in use and committed
-- GPU (NVIDIA via NVML): core load, VRAM, video encode/decode, power and clock
+- GPU: core load, VRAM and video encode/decode for every graphics card (NVIDIA,
+  AMD, Intel), plus power and clock on NVIDIA. One graph per card or one graph
+  for all, and any card can be switched off. Each card has an icon: a shape and
+  colour for the maker (green hexagon N, red diamond A, blue circle I) with the
+  chipset next to it ("3080 Ti", "7900 XTX", "UHD 770")
 - Network: download and upload in bits per second, either one combined graph of
   all physical adapters or one graph per adapter you tick
 - Drives: one row per mounted drive letter: the letter, a used-space bar with
@@ -94,7 +98,7 @@ Panels (each its own graph group, reorderable, individually switchable):
   the same logs and are kept in `ai-history.json` next to the config.
 
 Memory, GPU, Network and the drive graphs carry a tiny legend of the lines that
-are switched on (network and drives include the current values).
+are switched on (network, drives and the all-GPUs graph include the current values).
 
 Each graph is split into a history side (coarse buckets, average or peak) and a
 live side (default 0.5 s per pixel). Live seconds, history hours and the split
@@ -140,8 +144,7 @@ widget again even if unpacking fails.
 
 ## Build from source
 
-Requirements: Windows 10/11, .NET 8 SDK, an NVIDIA driver for the GPU panel
-(every other panel works without one).
+Requirements: Windows 10/11 and the .NET 8 SDK.
 
 ```powershell
 git clone https://github.com/SuperBartimus/GlassySystemGadget.git
@@ -194,7 +197,8 @@ Updates page can also check on a schedule and ask, or install on its own.
   or float over them.
 - One page per hardware type: height, live/history durations and split, average
   or peak history, fixed or automatic scale, per-line colour/width/glow/fill.
-  Network adds combined-or-selected adapters; Drives adds the drive checklist and
+  GPU adds separate-or-combined graphs and, for each card, show/hide, its own
+  graph height, icon text and lines; Network adds combined-or-selected adapters; Drives adds the drive checklist and
   show-activity / show-space-bar / compact-rows switches; Top processes adds rows, sort and the
   percentage at which the bar is full and red (default 25% of total CPU);
   Clipboard adds items kept, image size cap, capture sound (system or a .wav you
@@ -270,7 +274,9 @@ cache, a limit window past its reset time reading 0%, counting AI tokens from
 the logs (repeated records once, cache reads left out, a half-written line
 only once complete, a rewritten log recounted, history kept after a log is
 deleted), the heatmap's per-tool shading and week grid, AI records, streaks
-and personalities, a real wildcard performance-counter read and a real WMI query, the raw NtQuerySystemInformation
+and personalities, GPU handling (icon text from driver names, load from the
+Windows GPU counters, separate and combined graphs, a card switched off, added
+or moved to another slot, styling kept from older versions), a real wildcard performance-counter read and a real WMI query, the raw NtQuerySystemInformation
 offsets (checked against this process, including a buffer-growth regression this
 fixed), real CPU, RAM, drive, network and GPU sampling, autostart launcher
 quoting, the load and discharge colour ramps, clipboard classification and
@@ -305,6 +311,10 @@ not touched.
 - Device-loss recovery (GPU reset) and multi-monitor DPI changes are coded but
   were not exercised. The GPU renderer was confirmed working inside an RDP
   session; a software (WARP) fallback exists and was tested by forcing it.
+- GPUs: NVIDIA cards are read through NVML, all others through the Windows GPU
+  counters (what Task Manager uses), which have no power or clock. The dev
+  machine has two NVIDIA cards; the counter path was checked on those with NVML
+  switched off, but no real AMD or Intel card has been tried.
 - Drive activity comes from Windows LogicalDisk counters. Drives with no counter
   (a CD drive) get no graph; a drive is judged by its data (empty for several
   samples in a row), not by whether the counter path was accepted.

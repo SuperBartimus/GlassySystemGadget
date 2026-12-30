@@ -55,6 +55,11 @@ internal static class Native
     [StructLayout(LayoutKind.Sequential)] public struct NvmlUtil { public uint Gpu, Memory; }
     [StructLayout(LayoutKind.Sequential)] public struct NvmlMem { public ulong Total, Free, Used; }
     [DllImport("nvml.dll")] public static extern int nvmlInit_v2();
+    [DllImport("nvml.dll")] public static extern int nvmlShutdown();
+    [DllImport("nvml.dll")] public static extern int nvmlDeviceGetCount_v2(out uint count);
+    /// <summary>nvmlPciInfo_t: busIdLegacy[16], domain, bus, device, pciDeviceId (device id high, vendor id low), then fields not used here.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 68)] public struct NvmlPci { [FieldOffset(20)] public uint Bus; [FieldOffset(24)] public uint Device; [FieldOffset(28)] public uint PciDeviceId; }
+    [DllImport("nvml.dll")] public static extern int nvmlDeviceGetPciInfo_v3(IntPtr dev, out NvmlPci pci);
     [DllImport("nvml.dll")] public static extern int nvmlDeviceGetHandleByIndex_v2(uint index, out IntPtr dev);
     [DllImport("nvml.dll")] public static extern int nvmlDeviceGetUtilizationRates(IntPtr dev, out NvmlUtil u);
     [DllImport("nvml.dll")] public static extern int nvmlDeviceGetMemoryInfo(IntPtr dev, out NvmlMem m);
@@ -63,6 +68,46 @@ internal static class Native
     [DllImport("nvml.dll")] public static extern int nvmlDeviceGetPowerUsage(IntPtr dev, out uint milliwatts);
     [DllImport("nvml.dll")] public static extern int nvmlDeviceGetClockInfo(IntPtr dev, uint clockType, out uint mhz);
     [DllImport("nvml.dll", CharSet = CharSet.Ansi)] public static extern int nvmlDeviceGetName(IntPtr dev, StringBuilder name, uint len);
+
+    // ---- gdi32 (display adapters, as the kernel knows them: LUID, PCI ids and address, memory) ----
+    [StructLayout(LayoutKind.Sequential)] struct KmtEnum { public uint Count; public IntPtr Adapters; }
+    [StructLayout(LayoutKind.Sequential)] struct KmtAdapter { public uint Handle; public uint LuidLow; public int LuidHigh; public uint Sources; public int Precise; }
+    [StructLayout(LayoutKind.Sequential)] struct KmtQuery { public uint Handle; public int Type; public IntPtr Data; public uint Size; }
+    [DllImport("gdi32.dll")] static extern int D3DKMTEnumAdapters2(ref KmtEnum e);
+    [DllImport("gdi32.dll")] static extern int D3DKMTQueryAdapterInfo(ref KmtQuery q);
+    [DllImport("gdi32.dll")] static extern int D3DKMTCloseAdapter(ref uint handle);
+    /// <summary>Luid is spelled the way the GPU performance counters spell it in instance names.</summary>
+    public readonly record struct DisplayAdapter(string Luid, string Name, uint Vendor, uint Device, uint Bus, uint Slot, ulong DedicatedBytes, ulong SharedBytes);
+
+    /// <summary>Every adapter that renders in hardware. Leaves out the Basic Render Driver and indirect displays (RDP, USB and
+    /// virtual monitors), which report the vendor and device id of the card that draws for them.</summary>
+    public static unsafe List<DisplayAdapter> DisplayAdapters()
+    {
+        const int SegmentSize = 3, Address = 6, RegistryInfo = 8, AdapterType = 15, DeviceIds = 31;   // KMTQUERYADAPTERINFOTYPE
+        const uint Render = 1, Software = 4, Indirect = 64;                                            // D3DKMT_ADAPTERTYPE
+        var found = new List<DisplayAdapter>(); var e = new KmtEnum();
+        if (D3DKMTEnumAdapters2(ref e) != 0 || e.Count == 0) return found;   // the first call only gives the most there can be
+        var list = new KmtAdapter[e.Count];
+        fixed (KmtAdapter* p = list) { e.Adapters = (IntPtr)p; if (D3DKMTEnumAdapters2(ref e) != 0) return found; }
+        for (int i = 0; i < e.Count; i++)
+        {
+            var a = list[i];
+            byte[] Ask(int type, int size)
+            {
+                var b = new byte[size];
+                fixed (byte* p = b) { var q = new KmtQuery { Handle = a.Handle, Type = type, Data = (IntPtr)p, Size = (uint)size }; return D3DKMTQueryAdapterInfo(ref q) == 0 ? b : null; }
+            }
+            if (Ask(AdapterType, 4) is { } t && (BitConverter.ToUInt32(t) & (Render | Software | Indirect)) == Render && Ask(DeviceIds, 28) is { } id)
+            {
+                var at = Ask(Address, 12); var mem = Ask(SegmentSize, 24); var reg = Ask(RegistryInfo, 260 * 2 * 4);
+                string name = reg == null ? "" : Encoding.Unicode.GetString(reg, 0, 260 * 2).Split('\0')[0];
+                found.Add(new DisplayAdapter($"luid_0x{a.LuidHigh:X8}_0x{a.LuidLow:X8}", name == "" ? "GPU" : name, BitConverter.ToUInt32(id, 4), BitConverter.ToUInt32(id, 8),
+                    at == null ? uint.MaxValue : BitConverter.ToUInt32(at), at == null ? 0 : BitConverter.ToUInt32(at, 4), mem == null ? 0 : BitConverter.ToUInt64(mem), mem == null ? 0 : BitConverter.ToUInt64(mem, 16)));
+            }
+            D3DKMTCloseAdapter(ref a.Handle);
+        }
+        return found;
+    }
 
     // ---- PDH ----
     [StructLayout(LayoutKind.Sequential)] public struct PdhDouble { public uint Status; public double Value; }

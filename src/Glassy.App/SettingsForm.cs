@@ -71,6 +71,9 @@ public sealed class SettingsForm : Form
         host.Controls.Add(i == 0 ? GeneralPage() : i == 1 ? ThemePage() : i == Kinds.Length + 2 ? UpdatesPage() : i == Kinds.Length + 3 ? AboutPage() : KindPage(Kinds[i - 2]));
     }
 
+    /// <summary>Rebuilds the page in place, for a choice that changes which settings it has.</summary>
+    void ReloadPage() { int y = -host.AutoScrollPosition.Y; ShowPage(nav.SelectedIndex); host.AutoScrollPosition = new Point(0, y); }
+
     // ------------------------------------------------------------ control helpers
     TableLayoutPanel Table()
     {
@@ -360,7 +363,8 @@ public sealed class SettingsForm : Form
         if (series)
         {
             var info = Note(TimeInfo(p)); void Refresh() => info.Text = TimeInfo(p);
-            if (kind != PanelKind.FileShare) Row(t, kind == PanelKind.Drives ? "Activity graph height (px)" : kind == PanelKind.Iis || kind == PanelKind.HyperV || kind == PanelKind.FileShare ? "Graph height (px)" : "Height (px)", Num(kind == PanelKind.Drives || kind == PanelKind.Iis || kind == PanelKind.HyperV || kind == PanelKind.FileShare ? 20 : 50, 500, p.Height, 0, 5, v => p.Height = (int)v));
+            // With a graph per GPU, each GPU's own block below has its height.
+            if (kind != PanelKind.FileShare && !(kind == PanelKind.Gpu && p.SeparateGpus && engine.GpuSettings(p).Count > 0)) Row(t, kind == PanelKind.Drives ? "Activity graph height (px)" : kind == PanelKind.Iis || kind == PanelKind.HyperV || kind == PanelKind.FileShare ? "Graph height (px)" : "Height (px)", Num(kind == PanelKind.Drives || kind == PanelKind.Iis || kind == PanelKind.HyperV || kind == PanelKind.FileShare ? 20 : 50, 500, p.Height, 0, 5, v => p.Height = (int)v));
             if (kind == PanelKind.Drives)
             {
                 Row(t, "", Chk("Show activity graph (read / write)", p.ShowActivity, v => p.ShowActivity = v));
@@ -477,7 +481,8 @@ public sealed class SettingsForm : Form
         }
 
         // Dock.Top stacks in reverse add order: the last control added ends up at the top.
-        if (series && p.Lines.Count > 0) { stack.Controls.Add(LinesGrid(p)); stack.Controls.Add(LineButtons(p)); }
+        if (kind == PanelKind.Gpu) stack.Controls.Add(GpuExtras(p));
+        else if (series && p.Lines.Count > 0) { stack.Controls.Add(LinesGrid(p.Lines)); stack.Controls.Add(LineButtons(p.Lines)); }
         if (kind == PanelKind.Network) stack.Controls.Add(NetworkExtras(p));
         if (kind == PanelKind.Drives) stack.Controls.Add(DrivesExtras(p));
         if (kind == PanelKind.Clipboard) stack.Controls.Add(ClipboardExtras(p));
@@ -514,6 +519,44 @@ public sealed class SettingsForm : Form
         var head = new Label { Text = "Adapters", AutoSize = true, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), Dock = DockStyle.Top, Padding = new Padding(0, 6, 0, 4) };
         list.Dock = DockStyle.Top;
         box.Controls.Add(list); box.Controls.Add(sel); box.Controls.Add(all); box.Controls.Add(head);
+        return box;
+    }
+
+    Control GpuExtras(PanelConfig p)
+    {
+        var box = new Panel { Dock = DockStyle.Top, AutoSize = true };
+        Label Sub(string s) => new() { Text = s, AutoSize = true, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), Dock = DockStyle.Top, Padding = new Padding(18, 10, 0, 0) };
+        var parts = new List<Control>();   // top to bottom; added in reverse below, as Dock.Top wants
+
+        var modes = new Panel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(18, 4, 18, 4) };
+        var one = new RadioButton { Text = "One graph for all GPUs", AutoSize = true, Checked = !p.SeparateGpus, Dock = DockStyle.Top };
+        var each = new RadioButton { Text = "A separate graph for each GPU", AutoSize = true, Checked = p.SeparateGpus, Dock = DockStyle.Top };
+        each.CheckedChanged += (_, _) => { p.SeparateGpus = each.Checked; changed(); BeginInvoke(ReloadPage); };   // after the click is done with these two buttons
+        modes.Controls.Add(one); modes.Controls.Add(each);
+        parts.Add(Sub("Graphs")); parts.Add(modes);
+
+        var cards = engine.GpuSettings(p);
+        if (cards.Count == 0) { var none = Table(); none.Controls.Add(new Label()); none.Controls.Add(Note("No graphics card was found.")); parts.Add(none); }
+        foreach (var (info, gc) in cards)
+        {
+            parts.Add(Sub(info.Badge == GpuFormat.ShortName(gc.Name) ? gc.Name : $"{gc.Name}  ({info.Badge})"));
+            var t = Table();
+            Row(t, "", Chk("Show this GPU", gc.Enabled, v => gc.Enabled = v));
+            if (p.SeparateGpus) Row(t, "Height (px)", Num(50, 500, gc.Height > 0 ? gc.Height : p.Height, 0, 5, v => gc.Height = (int)v));
+            var label = new TextBox { Text = gc.Label, PlaceholderText = GpuFormat.ShortName(gc.Name), MaxLength = 16, Width = 160, BackColor = Bg2, ForeColor = Fg, BorderStyle = BorderStyle.FixedSingle };
+            label.TextChanged += (_, _) => { gc.Label = label.Text; changed(); };
+            Row(t, "Icon text (empty = chipset)", label);
+            var lines = p.SeparateGpus ? gc.Lines : gc.CombinedLines;
+            parts.Add(t); parts.Add(LineButtons(lines)); parts.Add(LinesGrid(lines));
+        }
+        var gone = p.Gpus.Where(g => cards.All(c => c.Cfg != g)).ToList();
+        if (gone.Count > 0)
+        {
+            var t = Table();
+            foreach (var g in gone) Row(t, g.Name, Btn("Forget", () => { p.Gpus.Remove(g); changed(); BeginInvoke(ReloadPage); }));
+            parts.Add(Sub("Not in this computer now")); parts.Add(t);
+        }
+        for (int i = parts.Count - 1; i >= 0; i--) box.Controls.Add(parts[i]);
         return box;
     }
 
@@ -640,20 +683,20 @@ public sealed class SettingsForm : Form
         reload();
     }
 
-    Control LineButtons(PanelConfig p)
+    Control LineButtons(List<LineConfig> lines)
     {
         var f = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, Padding = new Padding(18, 0, 0, 4) };
-        f.Controls.Add(Btn("Show all lines", () => { foreach (var l in p.Lines) l.Visible = true; changed(); Reload(); }));
-        f.Controls.Add(Btn("Hide all but first", () => { for (int i = 0; i < p.Lines.Count; i++) p.Lines[i].Visible = i == 0; changed(); Reload(); }));
+        f.Controls.Add(Btn("Show all lines", () => { foreach (var l in lines) l.Visible = true; changed(); Reload(); }));
+        f.Controls.Add(Btn("Hide all but first", () => { for (int i = 0; i < lines.Count; i++) lines[i].Visible = i == 0; changed(); Reload(); }));
         return f;
         void Reload() => ShowPage(nav.SelectedIndex);
     }
 
-    Control LinesGrid(PanelConfig p)
+    Control LinesGrid(List<LineConfig> lines)
     {
         var grid = new DataGridView
         {
-            Dock = DockStyle.Top, Height = Math.Min(360, 34 + p.Lines.Count * 24), AllowUserToAddRows = false, AllowUserToDeleteRows = false, AllowUserToResizeRows = false,
+            Dock = DockStyle.Top, Height = Math.Min(360, 34 + lines.Count * 24), AllowUserToAddRows = false, AllowUserToDeleteRows = false, AllowUserToResizeRows = false,
             RowHeadersVisible = false, BackgroundColor = Bg2, GridColor = Color.FromArgb(70, 55, 95), BorderStyle = BorderStyle.None, EnableHeadersVisualStyles = false,
             SelectionMode = DataGridViewSelectionMode.CellSelect, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None, ScrollBars = ScrollBars.Vertical,
         };
@@ -665,7 +708,7 @@ public sealed class SettingsForm : Form
         grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Width", Width = 60 });
         grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Glow", Width = 50 });
         grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Fill", Width = 50 });
-        foreach (var l in p.Lines)
+        foreach (var l in lines)
         {
             int r = grid.Rows.Add(l.Visible, l.Label, l.Color, l.Width.ToString("0.0#", CultureInfo.CurrentCulture), l.Glow, l.Fill);
             grid.Rows[r].Tag = l; Swatch(grid.Rows[r].Cells[2], l.Color);

@@ -206,11 +206,16 @@ public class SourceSmokeTests
     }
 
     [Fact]
-    public void Gpu_reports_when_nvml_present()
+    public void Every_real_gpu_is_found_once_and_reports_load_and_memory() => CheckRealGpus(true);
+    [Fact]
+    public void Every_real_gpu_reports_without_a_vendor_library_too() => CheckRealGpus(false);
+
+    static void CheckRealGpus(bool nvml)
     {
-        using var g = new GpuSource(); if (!g.Available) return;   // machines without an NVIDIA driver skip
-        var v = new float[4]; g.Sample(v);
-        Assert.InRange(v[0], 0, 100); Assert.InRange(v[1], 0.01, 100);
+        using var g = new GpuHub(nvml); if (g.Gpus.Count == 0) return;   // a VM without a GPU skips
+        Assert.Equal(g.Gpus.Count, g.Gpus.Select(x => x.Id).Distinct().Count());
+        g.Track(g.Gpus.Select(x => x.Id)); g.Update(); Thread.Sleep(300); g.Update();   // a rate counter needs two reads
+        foreach (var x in g.Gpus) { var r = g.Read(x.Id); Assert.InRange(r.Core, 0, 100); Assert.InRange(r.VramPct, 0, 100); Assert.True(r.VramTotal > 0); }
     }
 
     [Fact]

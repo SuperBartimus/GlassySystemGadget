@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace Glassy.Core;
 
-/// <summary>Everything the renderer needs for one drawn section (a whole panel, one drive, or one network adapter).</summary>
+/// <summary>Everything the renderer needs for one drawn section (a whole panel, one drive, one network adapter or one GPU).</summary>
 public sealed class PanelRuntime
 {
     public PanelConfig Cfg = null!;
@@ -36,6 +36,9 @@ public sealed class PanelRuntime
     internal string[] SeriesKeys = Array.Empty<string>();
     internal string TimingKey = "";
     public bool IsSeries => Source != null;
+    /// <summary>The graph's lines: the panel's own, except that each GPU has its own set.</summary>
+    public List<LineConfig> Lines => OwnLines ?? Cfg.Lines;
+    internal List<LineConfig> OwnLines;
 }
 
 /// <summary>Owns the data sources and per-section buffers; the UI calls Apply on config changes and Tick on a timer.</summary>
@@ -73,6 +76,7 @@ public sealed class Engine : IDisposable
     readonly Dictionary<(PanelKind, string), PanelRuntime> runtimes = new();
     IVolumeProvider volumes; readonly bool ownsVolumes;
     INetProvider net; readonly bool ownsNet;
+    IGpuProvider gpu; readonly bool ownsGpu;
     IBatteryProvider battery; readonly bool ownsBattery;
     IWeatherProvider weather; readonly bool ownsWeather;
     IIisProvider iis; readonly bool ownsIis;
@@ -93,10 +97,11 @@ public sealed class Engine : IDisposable
     public static string ClipboardDirFor(string configPath) => Path.Combine(Path.GetDirectoryName(configPath)!, "Clipboard");
     public static string DefaultClipboardDir => ClipboardDirFor(ConfigStore.DefaultPath);
 
-    public Engine(AppConfig cfg, IVolumeProvider volumes = null, INetProvider net = null, ClipboardStore clipboard = null, string configPath = null, IBatteryProvider battery = null, IWeatherProvider weather = null, IIisProvider iis = null, IHyperVProvider hyperV = null, IFileShareProvider shares = null, IAiUsageProvider ai = null, bool demoDriveGraphs = false)
+    public Engine(AppConfig cfg, IVolumeProvider volumes = null, INetProvider net = null, ClipboardStore clipboard = null, string configPath = null, IBatteryProvider battery = null, IWeatherProvider weather = null, IIisProvider iis = null, IHyperVProvider hyperV = null, IFileShareProvider shares = null, IAiUsageProvider ai = null, bool demoDriveGraphs = false, IGpuProvider gpu = null)
     {
         this.volumes = volumes; ownsVolumes = volumes == null;
         this.net = net; ownsNet = net == null;
+        this.gpu = gpu; ownsGpu = gpu == null;
         this.battery = battery; ownsBattery = battery == null;
         this.weather = weather; ownsWeather = weather == null;
         this.iis = iis; ownsIis = iis == null;
@@ -112,6 +117,7 @@ public sealed class Engine : IDisposable
 
     IVolumeProvider Volumes => volumes ??= new VolumeWatcher();
     INetProvider Net => net ??= new NetHub();
+    IGpuProvider Gpu => gpu ??= new GpuHub();
     IBatteryProvider Battery => battery ??= new SystemBatteryProvider();
     IWeatherProvider Weather => weather ??= new OpenMeteoWeatherProvider();
     IIisProvider Iis => iis ??= new PdhIisProvider();
@@ -130,7 +136,7 @@ public sealed class Engine : IDisposable
     IPanelSource SourceFor(PanelKind k)
     {
         if (sources.TryGetValue(k, out var s)) return s;
-        s = k switch { PanelKind.Cpu => new CpuSource(), PanelKind.Ram => new RamSource(), PanelKind.Gpu => new GpuSource(), PanelKind.Battery => new BatterySource(() => Battery.Snapshot), PanelKind.Iis => new IisSource(() => Iis), PanelKind.HyperV => new HyperVSource(() => HyperV), PanelKind.FileShare => new FileShareSource(() => Shares), _ => null };
+        s = k switch { PanelKind.Cpu => new CpuSource(), PanelKind.Ram => new RamSource(), PanelKind.Battery => new BatterySource(() => Battery.Snapshot), PanelKind.Iis => new IisSource(() => Iis), PanelKind.HyperV => new HyperVSource(() => HyperV), PanelKind.FileShare => new FileShareSource(() => Shares), _ => null };
         if (s != null) sources[k] = s;
         return s;
     }
@@ -138,9 +144,39 @@ public sealed class Engine : IDisposable
     /// <summary>Adds missing lines (first run, CPU thread count changed) and drops lines a source no longer produces; keeps user styling.</summary>
     public static void ReconcileLines(PanelConfig p, IPanelSource src)
     {
-        var defaults = src.DefaultLines();
-        var byKey = p.Lines.ToDictionary(l => l.Key);
-        p.Lines = defaults.Select(d => byKey.TryGetValue(d.Key, out var have) ? have : d).ToList();
+        p.Lines = Reconcile(p.Lines, src.DefaultLines());
+    }
+    static List<LineConfig> Reconcile(IEnumerable<LineConfig> have, IReadOnlyList<LineConfig> defaults)
+    {
+        var byKey = have.ToDictionary(l => l.Key);
+        return defaults.Select(d => byKey.TryGetValue(d.Key, out var h) ? h : d).ToList();
+    }
+
+    /// <summary>Every graphics card present with its settings, which are created the first time a card is seen. The GpuInfo
+    /// carries the user's own icon text when there is one.</summary>
+    public List<(GpuInfo Info, GpuConfig Cfg)> GpuSettings(PanelConfig pc)
+    {
+        var result = new List<(GpuInfo, GpuConfig)>();
+        foreach (var g in Gpu.Gpus)
+        {
+            var gc = pc.Gpus.FirstOrDefault(x => x.Id == g.Id);
+            if (gc == null)
+            {
+                // The PCI address in the id changes when a card is moved or other hardware shifts the numbering: the same
+                // model at an address nothing uses now is taken to be that card and keeps its settings.
+                gc = pc.Gpus.FirstOrDefault(x => x.Id.Length > 9 && g.Id.StartsWith(x.Id[..9]) && Gpu.Gpus.All(o => o.Id != x.Id));
+                if (gc != null) foreach (var l in gc.CombinedLines) l.Key = l.Key.Replace(gc.Id, g.Id);
+                else pc.Gpus.Add(gc = new GpuConfig());
+                gc.Id = g.Id;
+            }
+            gc.Name = g.Name;
+            var info = string.IsNullOrWhiteSpace(gc.Label) ? g : g with { Badge = gc.Label.Trim() };
+            gc.Lines = Reconcile(gc.Lines.Count > 0 ? gc.Lines : pc.Lines.Select(l => l.Clone()), GpuView.SingleLines());
+            var combined = GpuView.CombinedLines(info); gc.CombinedLines = Reconcile(gc.CombinedLines, combined);
+            for (int i = 0; i < combined.Count; i++) gc.CombinedLines[i].Label = combined[i].Label;   // follows the icon text
+            result.Add((info, gc));
+        }
+        return result;
     }
 
     static bool HasLegendRow(PanelKind k) => k == PanelKind.Ram || k == PanelKind.Gpu || k == PanelKind.Network || k == PanelKind.Iis || k == PanelKind.HyperV || k == PanelKind.FileShare;
@@ -174,6 +210,7 @@ public sealed class Engine : IDisposable
         {
             if (pc.Kind == PanelKind.Drives) sb.Append("D:").AppendJoin(';', VisibleVolumes(pc).Select(v => v.Key + (HasDriveCounter(v.Letter) ? "+" : "-"))).Append('|');
             else if (pc.Kind == PanelKind.Network && pc.SeparateAdapters) sb.Append("N:").AppendJoin(';', SelectedAdapters(pc)).Append('|');
+            else if (pc.Kind == PanelKind.Gpu) sb.Append("G:").AppendJoin(';', Gpu.Gpus.Select(g => g.Id)).Append('|');
             else if (pc.Kind == PanelKind.Battery) sb.Append("B:").Append(BatteryPresent).Append('|');
             else if (pc.Kind == PanelKind.AiUsage && runtimes.TryGetValue((PanelKind.AiUsage, ""), out var art)) sb.Append("A:").AppendJoin(',', AiUsageFormat.Rows(pc, art.Ai).Select(r => r.Kind)).Append('|');   // a provider gaining or losing a window resizes the panel
             else if (sources.GetValueOrDefault(pc.Kind) is PerItemSource ps) sb.Append(pc.Kind).Append(':').Append(ps.LayoutSignature(pc)).Append('|');   // a site or VM appearing adds a line and a row
@@ -189,7 +226,7 @@ public sealed class Engine : IDisposable
         var mem = new Native.MemoryStatusEx { Length = (uint)Marshal.SizeOf<Native.MemoryStatusEx>() };
         if (Native.GlobalMemoryStatusEx(ref mem)) TotalPhysBytes = (long)mem.TotalPhys;
         int plotCells = (int)(Config.Global.Width - 2 * Margin - 16);
-        var live = new HashSet<(PanelKind, string)>(); var adapters = new List<string>();
+        var live = new HashSet<(PanelKind, string)>(); var adapters = new List<string>(); var gpus = new List<string>();
         var colY = new Dictionary<int, float>();   // next free y per column
 
         var drivesCfg = Config.Panels.FirstOrDefault(p => p.Enabled && p.Kind == PanelKind.Drives);
@@ -202,6 +239,12 @@ public sealed class Engine : IDisposable
             var subs = new List<(string sub, string title, VolumeRow vol)>();
             if (pc.Kind == PanelKind.Drives) subs.AddRange(VisibleVolumes(pc).Select(v => (v.Letter, v.Letter + ":", v)));
             else if (pc.Kind == PanelKind.Network && pc.SeparateAdapters) subs.AddRange(SelectedAdapters(pc).Select(a => (a, a, (VolumeRow)null)));
+            else if (pc.Kind == PanelKind.Gpu)
+            {
+                var on = GpuSettings(pc).Where(g => g.Cfg.Enabled).Select(g => g.Info.Id).ToList(); gpus.AddRange(on);
+                if (pc.SeparateGpus && on.Count > 0) subs.AddRange(on.Select(id => (id, "", (VolumeRow)null)));
+                else if (on.Count > 0 || Gpu.Gpus.Count == 0) subs.Add(("", "", null));   // no card at all still says so; every card switched off shows nothing
+            }
             else subs.Add(("", "", null));
 
             int col = ColumnOf(pc, Config.Global.Dock);
@@ -230,6 +273,7 @@ public sealed class Engine : IDisposable
         float bottom = colY.Values.Max();
         foreach (var dead in runtimes.Keys.Where(k => !live.Contains(k)).ToList()) runtimes.Remove(dead);   // a removed USB stick or adapter releases its history
         if (net != null || adapters.Count > 0) Net.Track(adapters);
+        gpu?.Track(gpus);
 
         TotalHeight = Math.Max(20, bottom - PanelGap + Margin);
         layoutSig = Signature();
@@ -259,6 +303,7 @@ public sealed class Engine : IDisposable
         rt.LegendRow = HasLegendRow(kind);
         rt.CompactDrive = kind == PanelKind.Drives && pc.DriveCompact;
         rt.PlotLeft = rt.PlotRight = 0;
+        float height = pc.Height, extraLegend = 0;   // a GPU can have its own height; the combined GPU legend can wrap
         if (rt.CompactDrive)
         {
             var dl = DriveRowLayout.For(Margin + 10, (float)Config.Global.Width - Margin - 10);
@@ -266,7 +311,14 @@ public sealed class Engine : IDisposable
         }
         switch (kind)
         {
-            case PanelKind.Cpu: case PanelKind.Ram: case PanelKind.Gpu: case PanelKind.Battery: case PanelKind.Iis: case PanelKind.HyperV: case PanelKind.FileShare: rt.Source = SourceFor(kind); break;
+            case PanelKind.Cpu: case PanelKind.Ram: case PanelKind.Battery: case PanelKind.Iis: case PanelKind.HyperV: case PanelKind.FileShare: rt.Source = SourceFor(kind); break;
+            case PanelKind.Gpu:
+                var cards = GpuSettings(pc).Where(g => rt.Sub == "" ? g.Cfg.Enabled : g.Info.Id == rt.Sub).ToList();
+                bool combined = rt.Sub == "" && cards.Count > 0; var view = new GpuView(Gpu, cards.Select(g => g.Info).ToList(), combined);
+                rt.Source = view; rt.OwnLines = combined ? cards.SelectMany(g => g.Cfg.CombinedLines).ToList() : cards.FirstOrDefault().Cfg?.Lines ?? GpuView.SingleLines();
+                if (combined) extraLegend = Math.Max(0, view.LegendRows(rt.Lines, (float)Config.Global.Width - 2 * (Margin + 10)).Count - 1) * LegendRowH;
+                else if (cards.Count > 0 && cards[0].Cfg.Height > 0) height = cards[0].Cfg.Height;
+                break;
             case PanelKind.Network:
                 if (rt.Source is not NetView nv || nv.Adapter != (rt.Sub == "" ? null : rt.Sub)) rt.Source = new NetView(Net, rt.Sub == "" ? null : rt.Sub);
                 break;
@@ -280,15 +332,15 @@ public sealed class Engine : IDisposable
 
         if (rt.Source != null)
         {
-            if (!(rt.Source is PerItemSource { Ready: false } && pc.Lines.Count > 0)) ReconcileLines(pc, rt.Source);
+            if (kind != PanelKind.Gpu && !(rt.Source is PerItemSource { Ready: false } && pc.Lines.Count > 0)) ReconcileLines(pc, rt.Source);
             rt.Source.Configure(pc);
             var t = new TimeLayout(plotCells, pc.SplitPercent, pc.LiveSeconds, pc.HistorySeconds, Config.Global.TickMs);
             string key = $"{plotCells}|{Config.Global.TickMs}|{pc.LiveSeconds}|{pc.HistorySeconds}|{pc.SplitPercent}|{pc.History}";
-            var lineKeys = pc.Lines.Select(l => l.Key).ToArray();
+            var lineKeys = rt.Lines.Select(l => l.Key).ToArray();
             if (key != rt.TimingKey)
             {
                 rt.TimingKey = key; rt.Layout = t;
-                rt.Series = pc.Lines.Select(_ => new SeriesBuffer(t, pc.History)).ToArray();
+                rt.Series = rt.Lines.Select(_ => new SeriesBuffer(t, pc.History)).ToArray();
             }
             else if (!lineKeys.SequenceEqual(rt.SeriesKeys))
             {
@@ -322,8 +374,8 @@ public sealed class Engine : IDisposable
         }
         else if (rt.Source != null)
         {
-            rt.PlotTopOffset = Header - 2 + (rt.LegendRow ? LegendRowH : 0);
-            rt.Height = pc.Height; rt.PlotHeight = Math.Max(10, pc.Height - rt.PlotTopOffset - 8);
+            rt.PlotTopOffset = Header - 2 + (rt.LegendRow ? LegendRowH : 0) + extraLegend;
+            rt.Height = height + extraLegend; rt.PlotHeight = Math.Max(10, rt.Height - rt.PlotTopOffset - 8);
         }
         else if (kind == PanelKind.TopProcesses) rt.Height = Header + pc.Count * RowProc + 6;
         else if (kind == PanelKind.Clipboard) rt.Height = Math.Max(ClipMinHeight, pc.Height);
@@ -340,6 +392,7 @@ public sealed class Engine : IDisposable
         bool doProc = now - lastProc >= 2000, doSlow = now - lastSlow >= 30000;
 
         if (net != null) net.Update();   // may add/remove adapters, so before the layout check
+        gpu?.Update();                   // likewise for graphics cards
         if (Signature() != layoutSig) Rebuild();
         else if (volumes != null)
             foreach (var p in Panels.Where(p => p.Volume != null)) p.Volume = volumes.Snapshot.FirstOrDefault(v => v.Letter == p.Sub) ?? p.Volume;   // free-space changes
@@ -423,7 +476,7 @@ public sealed class Engine : IDisposable
     static double AutoScale(PanelRuntime p)
     {
         float max = 0;
-        for (int i = 0; i < p.Series.Length; i++) if (p.Cfg.Lines[i].Visible) max = Math.Max(max, p.Series[i].MaxDisplayed());
+        for (int i = 0; i < p.Series.Length; i++) if (p.Lines[i].Visible) max = Math.Max(max, p.Series[i].MaxDisplayed());
         return Math.Max(p.Source.MinScale, Fmt.NiceCeilUnits(max * 1.05, p.Source.UnitBase));
     }
 
@@ -438,6 +491,7 @@ public sealed class Engine : IDisposable
         procs?.Dispose(); activity?.Dispose();
         if (ownsVolumes) volumes?.Dispose();
         if (ownsNet) net?.Dispose();
+        if (ownsGpu) gpu?.Dispose();
         if (ownsBattery) battery?.Dispose();
         if (ownsWeather) weather?.Dispose();
         if (ownsIis) iis?.Dispose();

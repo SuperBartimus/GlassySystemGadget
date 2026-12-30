@@ -238,55 +238,6 @@ public sealed class RamSource : IPanelSource
     public void Dispose() { }
 }
 
-// ---------------------------------------------------------------- GPU (NVIDIA via NVML)
-public sealed class GpuSource : IPanelSource
-{
-    IntPtr dev; string name = ""; string readout = "";
-    public bool Available { get; }
-    public PanelKind Kind => PanelKind.Gpu;
-    public float MinScale => 100;
-    public double UnitBase => 1000;
-    public bool LegendWithValues => false;
-
-    public GpuSource()
-    {
-        try
-        {
-            if (Native.nvmlInit_v2() != 0 || Native.nvmlDeviceGetHandleByIndex_v2(0, out dev) != 0) return;
-            var sb = new StringBuilder(96); if (Native.nvmlDeviceGetName(dev, sb, 96) == 0) name = sb.ToString().Replace("NVIDIA ", "").Replace("GeForce ", "");
-            Available = true;
-        }
-        catch (Exception ex) when (ex is DllNotFoundException || ex is EntryPointNotFoundException) { Available = false; }
-    }
-
-    public IReadOnlyList<LineConfig> DefaultLines() => new LineConfig[]
-    {
-        new() { Key = "gpu", Label = "Core", Color = "#4DA6FF", Width = 2f, Glow = true, Fill = true },
-        new() { Key = "vram", Label = "VRAM", Color = "#FF7AD9", Width = 1.5f },
-        new() { Key = "enc", Label = "Video encode", Color = "#FFD166", Width = 1f, Visible = false },
-        new() { Key = "dec", Label = "Video decode", Color = "#06D6A0", Width = 1f, Visible = false },
-    };
-    public void Configure(PanelConfig cfg) { }
-
-    public void Sample(float[] into)
-    {
-        Array.Fill(into, float.NaN);
-        if (!Available) { readout = "No NVIDIA GPU / NVML"; return; }
-        if (Native.nvmlDeviceGetUtilizationRates(dev, out var u) == 0) into[0] = u.Gpu;
-        string vram = "";
-        if (Native.nvmlDeviceGetMemoryInfo(dev, out var m) == 0 && m.Total > 0) { into[1] = 100f * m.Used / m.Total; vram = $"  VRAM {Fmt.Bytes(m.Used)}/{Fmt.Bytes(m.Total)}"; }
-        if (Native.nvmlDeviceGetEncoderUtilization(dev, out uint e, out _) == 0) into[2] = e;
-        if (Native.nvmlDeviceGetDecoderUtilization(dev, out uint d, out _) == 0) into[3] = d;
-        string extra = "";
-        if (Native.nvmlDeviceGetPowerUsage(dev, out uint mw) == 0) extra += $"  {mw / 1000.0:0} W";
-        if (Native.nvmlDeviceGetClockInfo(dev, 0, out uint mhz) == 0) extra += $"  {mhz} MHz";
-        readout = (extra + vram).Trim();
-    }
-    public string Readout(float[] l) => readout;
-    public string Format(float v) => Fmt.Pct(v);
-    public void Dispose() { }
-}
-
 // ---------------------------------------------------------------- Battery
 /// <summary>Two mutually-exclusive lines (percent while charging, percent while discharging - the other is NaN
 /// and SeriesBuffer.Push skips NaN) so the renderer can tell, per history cell, which colour the graph should be

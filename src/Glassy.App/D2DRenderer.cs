@@ -220,9 +220,9 @@ public sealed class D2DRenderer : IDisposable
         if (p.PlotHeight <= 0) return;   // file shares: no panel graph, each row draws its own
         var plot = PlotRect(p, W); int cells = p.Layout.HistCells + p.Layout.LiveCells;
         float cw = (plot.Right - plot.Left) / cells, ph = plot.Bottom - plot.Top; double max = Math.Max(1e-9, p.ScaleMax);
-        for (int li = 0; li < p.Cfg.Lines.Count && li < p.Series.Length; li++)
+        for (int li = 0; li < p.Lines.Count && li < p.Series.Length; li++)
         {
-            var lc = p.Cfg.Lines[li]; if (!lc.Visible) continue;
+            var lc = p.Lines[li]; if (!lc.Visible) continue;
             pts.Clear(); var s = p.Series[li];
             for (int i = 0; i < cells; i++)
             {
@@ -304,9 +304,9 @@ public sealed class D2DRenderer : IDisposable
     List<(string text, (byte r, byte g, byte b) col, float w)> LegendItems(PanelRuntime p)
     {
         var items = new List<(string, (byte, byte, byte), float)>();
-        for (int i = 0; i < p.Cfg.Lines.Count; i++)
+        for (int i = 0; i < p.Lines.Count; i++)
         {
-            var lc = p.Cfg.Lines[i]; if (!lc.Visible) continue;   // only lines that are switched on
+            var lc = p.Lines[i]; if (!lc.Visible) continue;   // only lines that are switched on
             if (p.Source is PerItemSource ps && ps.IsItemLine(lc.Key)) continue;   // per-site/per-VM colours are shown on their rows instead
             string t = lc.Label;
             if (p.Source.LegendWithValues && i < p.Latest.Length && !float.IsNaN(p.Latest[i])) t += " " + p.Source.Format(p.Latest[i]);
@@ -333,6 +333,59 @@ public sealed class D2DRenderer : IDisposable
         dc.FillRoundedRectangle(rr, Br(c, 0.20f)); dc.DrawRoundedRectangle(rr, Br(c, 0.65f), 0.8f);
         Text(s, fTag, x + 5, y + 1, x + w, y + 13, Br(c));
         return x + w + 4;
+    }
+
+    /// <summary>A graphics card's icon: a mark for the maker and the chipset next to it. The marks differ in shape and letter as
+    /// well as colour, so they don't rely on telling red from green, and are deliberately not the makers' logos.
+    /// Returns the x after it.</summary>
+    float GpuBadge(GpuInfo g, float x, float y)
+    {
+        const float H = 12, R = H / 2;
+        var (col, letter) = g.Vendor switch
+        {
+            GpuVendor.Nvidia => (((byte)118, (byte)185, (byte)0), "N"),
+            GpuVendor.Amd => (((byte)237, (byte)50, (byte)55), "A"),
+            GpuVendor.Intel => (((byte)0, (byte)150, (byte)235), "I"),
+            _ => (((byte)150, (byte)150, (byte)165), "G"),
+        };
+        float w = H + 4 + Measure(g.Badge, fTag) + 5; var c = new Vector2(x + R, y + R);
+        dc.FillRoundedRectangle(new RoundedRectangle(new RawRectF(x + R, y, x + w, y + H), 3, 3), Br(col, 0.28f));
+        dc.DrawRoundedRectangle(new RoundedRectangle(new RawRectF(x + R, y, x + w, y + H), 3, 3), Br(col, 0.75f), 0.8f);
+        if (g.Vendor == GpuVendor.Intel) dc.FillEllipse(new Ellipse(c, R + 0.5f, R + 0.5f), Br(col));
+        else if (g.Vendor == GpuVendor.Other) dc.FillRectangle(new RawRectF(x, y, x + H, y + H), Br(col));
+        else
+        {
+            int n = g.Vendor == GpuVendor.Nvidia ? 6 : 4;   // hexagon or diamond, a corner pointing up
+            var pt = Enumerable.Range(0, n).Select(i => c + (R + 1) * new Vector2(MathF.Sin(i * MathF.Tau / n), -MathF.Cos(i * MathF.Tau / n))).ToArray();
+            using var geo = factory.CreatePathGeometry();
+            using (var sink = geo.Open()) { sink.BeginFigure(pt[0], FigureBegin.Filled); sink.AddLines(pt[1..]); sink.EndFigure(FigureEnd.Closed); sink.Close(); }
+            dc.FillGeometry(geo, Br(col));
+        }
+        Text(letter, fCenter, x, y, x + H, y + H + 1, Br(255, 255, 255));
+        Text(g.Badge, fTag, x + H + 3, y + 0.5f, x + w, y + H + 1, Br(TitleCol));
+        return x + w;
+    }
+
+    /// <summary>The combined GPU graph's legend: each card's icon, then a colour tick and the value of each of its visible lines.</summary>
+    void GpuLegend(PanelRuntime p, GpuView view, float l, float y, float r)
+    {
+        foreach (var row in view.LegendRows(p.Lines, r - l))
+        {
+            float x = l;
+            foreach (var card in row)
+            {
+                x = GpuBadge(card.Gpu, x, y + 1) + 4;
+                foreach (var (line, name) in card.Items)
+                {
+                    string s = name + (line < p.Latest.Length && !float.IsNaN(p.Latest[line]) ? view.Format(p.Latest[line]) : "-"); float w = Measure(s, fSmall);
+                    dc.FillRoundedRectangle(new RoundedRectangle(new RawRectF(x, y + 5.5f, x + 9, y + 8f), 1, 1), Br(Hex(p.Lines[line].Color)));
+                    Text(s, fSmall, x + 12, y + 1, x + 14 + w, y + 14, Br(TitleCol, 0.75f));
+                    x += 12 + w + 7;
+                }
+                x += 4;
+            }
+            y += Engine.LegendRowH;
+        }
     }
 
     void Content(PanelRuntime p, float W, Engine e)
@@ -377,8 +430,11 @@ public sealed class D2DRenderer : IDisposable
         // series panels: title + readout, optional legend row, axis label
         Text(TitleOf(p), fTitle, l, t + 4, l + 150, t + 22, txt);
         float titleEnd = l + Measure(TitleOf(p), fTitle) + 8;
+        var gpus = p.Source as GpuView;
+        if (gpus is { Combined: false, Gpus.Count: 1 }) titleEnd = GpuBadge(gpus.Gpus[0], titleEnd, t + 7) + 8;
         Text(p.Readout ?? "", fSmallR, Math.Max(titleEnd, l + 70), t + 7, r, t + 22, dim);
-        if (p.LegendRow) DrawLegend(LegendItems(p), l, t + 21, r);
+        if (gpus is { Combined: true }) GpuLegend(p, gpus, l, t + 21, r);
+        else if (p.LegendRow) DrawLegend(LegendItems(p), l, t + 21, r);
         var plot = PlotRect(p, W);
         if (p.PlotHeight > 0)         Text(p.Source.Format((float)p.ScaleMax), fSmall, plot.Left + 2, plot.Top + 1, plot.Left + 90, plot.Top + 14, Br(TitleCol, 0.45f));
         if (p.Source is IisSource iis) IisRows(p, iis, l, r, plot.Bottom + 6, txt, dim);
